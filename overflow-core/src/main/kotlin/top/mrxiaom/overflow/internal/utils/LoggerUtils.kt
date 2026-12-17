@@ -4,8 +4,9 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import net.mamoe.mirai.utils.*
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
+import java.io.IOException
+import java.time.LocalDate
+import java.util.concurrent.TimeUnit
 import kotlin.reflect.KClass
 
 @Suppress("INVISIBLE_MEMBER")
@@ -24,8 +25,37 @@ internal fun MiraiLogger.asCoroutineExceptionHandler(
     }
 }
 
-internal fun getCurrentDay() = Calendar.getInstance()[Calendar.DAY_OF_MONTH]
-internal fun getCurrentDate() = SimpleDateFormat("yyyy-MM-dd").format(Date())
+internal fun getCurrentDate() = LocalDate.now().toString()
+
+/** 仅用于日志输出。告警必须绕过失败的输出目标，且不包含原消息或异常中的敏感信息。 */
+internal class LogFailureGuard(private val warn: (String) -> Unit = System.err::println) {
+    private var lastWarning: Long? = null
+
+    fun write(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: IOException) {
+            report(e)
+        } catch (e: SecurityException) {
+            report(e)
+        }
+    }
+
+    @Synchronized
+    private fun report(e: Exception) {
+        val now = System.nanoTime()
+        if (lastWarning?.let { now - it < TimeUnit.MINUTES.toNanos(1) } == true) return
+        lastWarning = now
+        val message = "日志写入失败 (${e.javaClass.simpleName})，下一条将再次尝试。此告警每分钟最多一次。"
+        try {
+            warn(message)
+        } catch (_: IOException) {
+            System.err.println(message)
+        } catch (_: SecurityException) {
+            System.err.println(message)
+        }
+    }
+}
 
 private val doNothing: (priority: SimpleLogger.LogPriority, message: String?, e: Throwable?) -> Unit =
     { _: SimpleLogger.LogPriority, _: String?, _: Throwable? -> error("stub") }
@@ -42,12 +72,11 @@ internal class LoggerInFolder @JvmOverloads constructor(
     /**
      * 保留日志文件多长时间. 毫秒数
      */
-    private val retain: Long = 1.weeksToMillis
+    private val retain: Long = 1.weeksToMillis,
+    private val today: () -> String = ::getCurrentDate
 ) : SimpleLogger("", doNothing) {
     private val inner = MiraiLogger.Factory.create(requester, identity)
-    init {
-        directory.mkdirs()
-    }
+    private val guard = LogFailureGuard(inner::warning)
 
     private fun checkOutdated() {
         val current = currentTimeMillis()
@@ -56,22 +85,23 @@ internal class LoggerInFolder @JvmOverloads constructor(
         }
     }
 
-    private var day = getCurrentDay()
+    private var date = today()
+    private var delegate = WithFileLogger(inner, File(directory, "$date.log"), guard)
 
-    private var delegate: WithFileLogger = WithFileLogger(inner, File(directory, "${getCurrentDate()}.log"))
-        get() {
-            val currentDay = getCurrentDay()
-            if (day != currentDay) {
-                day = currentDay
-                checkOutdated()
-                field = WithFileLogger(inner, File(directory, "${getCurrentDate()}.log"))
-            }
-            return field
+    @Synchronized
+    private fun currentLogger(): WithFileLogger {
+        val now = today()
+        if (date != now) {
+            date = now
+            delegate = WithFileLogger(inner, File(directory, "$date.log"), guard)
+            guard.write { checkOutdated() }
         }
+        return delegate
+    }
 
     override val logger: (priority: LogPriority, message: String?, e: Throwable?) -> Unit =
         { priority: LogPriority, message: String?, e: Throwable? ->
-            delegate.call(priority, message, e)
+            currentLogger().call(priority, message, e)
         }
 }
 
@@ -82,10 +112,15 @@ internal class LoggerInFolder @JvmOverloads constructor(
  */
 internal class WithFileLogger(
     val logger: MiraiLogger,
-    file: File
+    file: File,
+    guard: LogFailureGuard = LogFailureGuard(logger::warning)
 ) : MiraiLogger, PlatformLogger(logger.identity, {
     synchronized(logger) {
-        file.appendText(it + "\n")
+        // appendText 自行创建文件。每次重新打开，解除占用或恢复目录后即可继续写入。
+        guard.write {
+            file.parentFile?.let { parent -> if (!parent.isDirectory) parent.mkdirs() }
+            file.appendText(it + "\n")
+        }
     }
 }, false) {
     // Implementation notes v2.5.0:
@@ -93,13 +128,6 @@ internal class WithFileLogger(
     // See actual declaration in androidMain for a better impl (implements `MiraiLogger` only)
 
     public constructor(logger: MiraiLogger) : this(logger, File("${logger.identity}-${getCurrentDate()}.log"))
-
-    init {
-        file.parentFile?.mkdirs()
-        file.createNewFile()
-        require(file.isFile) { "Log file must be a file: $file" }
-        require(file.canWrite()) { "Log file must be write: $file" }
-    }
 
     override fun debug0(message: String?) {
         logger.debug(message)

@@ -5,10 +5,15 @@ import cn.evolvefield.onebot.client.util.ActionFailedException
 import cn.evolvefield.onebot.client.util.ActionSendRequest
 import cn.evolvefield.onebot.sdk.util.nullableString
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import org.java_websocket.WebSocket
 import org.slf4j.Logger
 import top.mrxiaom.overflow.action.ActionContext
+import top.mrxiaom.overflow.internal.utils.LogFailureGuard
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Description:
@@ -20,6 +25,7 @@ internal class ActionHandler(
     private val parent: Job?,
     private val logger: Logger
 ) {
+    val logGuard = LogFailureGuard()
     /**
      * 请求回调数据
      */
@@ -28,7 +34,16 @@ internal class ActionHandler(
     /**
      * 用于标识请求，可以是任何类型的数据，OneBot 将会在调用结果中原样返回
      */
-    private var echo = 0L
+    private val echo = AtomicLong()
+
+    // 只唤醒此连接上的请求。锁由持有者在 withLock 退出时释放，不能从关闭线程强制解锁。
+    fun onDisconnect(channel: WebSocket) {
+        for ((key, request) in apiCallbackMap) {
+            if (request.channel === channel && apiCallbackMap.remove(key, request)) {
+                request.disconnected()
+            }
+        }
+    }
 
     /**
      * 处理响应结果
@@ -39,7 +54,7 @@ internal class ActionHandler(
         respJson.nullableString("echo", null)?.also { echo ->
             // 唤醒挂起的协程
             apiCallbackMap.remove(echo)?.onCallback(respJson) ?: run {
-                logger.warn("收到了未知的 action 回应: $respJson")
+                logGuard.write { logger.warn("收到了未知的 action 回应: $respJson") }
             }
         }
     }
@@ -60,29 +75,30 @@ internal class ActionHandler(
         }
         val action = context.action
         val request = ActionSendRequest(bot, context, parent, logger, bot.channel, timeout)
-        val reqJson = generateReqJson(action, params) { echo ->
-            apiCallbackMap[echo] = request
-        }
+        val reqJson = generateReqJson(action, params)
+        val key = reqJson["echo"].asString
+        apiCallbackMap[key] = request
         return try {
             request.send(reqJson)
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
+            if (t is CancellationException && t !is TimeoutCancellationException) throw t
             val throwExceptions = context.throwExceptions
             if (throwExceptions == true) throw t
 
             val error = if (t is ActionFailedException) t.message else "[$action] ${t.message}"
             val message = "请求失败: $error。如果你认为这是 Overflow 的问题，请带上 logs/onebot 中的日志来反馈。"
-            if (throwExceptions == false) {
-                logger.warn(message)
-            } else { // throwExceptions == null
-                logger.trace(message)
+            logGuard.write {
+                if (throwExceptions == false) logger.warn(message) else logger.trace(message)
+                logger.trace("Stacktrace: ", t)
             }
-            logger.trace("Stacktrace: ", t)
             if (t is ActionFailedException) t.json
             else JsonObject().apply {
                 addProperty("status", "failed")
                 addProperty("retcode", -1)
                 addProperty("message", t.message ?: "")
             }
+        } finally {
+            apiCallbackMap.remove(key, request)
         }
     }
 
@@ -102,21 +118,17 @@ internal class ActionHandler(
      *
      * @param action 请求路径
      * @param params 请求参数
-     * @param block 回调这次请求的 `echo` 值
      * @return 请求数据结构，最终结果是未格式化的
      */
     private fun generateReqJson(
         action: String,
         params: JsonObject?,
-        block: (String) -> Unit = {}
     ): JsonObject {
         val json = JsonObject()
         json.addProperty("action", action)
         if (params != null) json.add("params", params)
-        val echoLong = echo++
+        val echoLong = echo.getAndUpdate { if (it == Long.MAX_VALUE - 1) 0 else it + 1 }
         json.addProperty("echo", echoLong)
-        if (echo >= Long.MAX_VALUE) echo = 0 // reset echo
-        block(echoLong.toString())
         return json
     }
 

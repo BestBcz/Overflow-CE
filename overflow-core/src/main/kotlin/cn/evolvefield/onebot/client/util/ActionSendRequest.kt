@@ -11,7 +11,6 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.java_websocket.WebSocket
@@ -30,7 +29,7 @@ internal class ActionSendRequest(
     private val context: ActionContext,
     parent: Job?,
     private val logger: Logger,
-    private val channel: WebSocket,
+    val channel: WebSocket,
     private val requestTimeout: Long
 ) {
     private val resp = CompletableDeferred<JsonObject>(parent)
@@ -42,19 +41,23 @@ internal class ActionSendRequest(
     @Throws(TimeoutCancellationException::class, ActionFailedException::class)
     suspend fun send(req: JsonObject): JsonObject {
         // 发送请求，并等待结果回调
-        val resp = mutex.withLock {
-            kotlin.runCatching {
+        val resp = try {
+            bot.sendMutex.withLock {
                 withTimeout(requestTimeout) {
+                    if (resp.isCompleted) return@withTimeout resp.await()
                     val echo = req.nullableString("echo", null)
-                    if (echo != null) {
-                        logger.debug("[Send][$echo] --> {}", req.toString())
-                    } else {
-                        logger.debug("[Send] --> {}", req.toString())
+                    val payload = req.toString()
+                    bot.adapter.logGuard.write {
+                        if (echo != null) logger.debug("[Send][$echo] --> {}", payload)
+                        else logger.debug("[Send] --> {}", payload)
                     }
-                    channel.send(req.toString())
+                    channel.send(payload)
                     resp.await()
                 }
-            }.onFailure { resp.cancel() }.getOrThrow()
+            }
+        } finally {
+            // 包括排队等待发送锁时被取消的请求。
+            resp.cancel()
         }
         // 根据请求上下文，进行调用失败检查判定
         if (resp.ignorable("status", if (context.ignoreStatus) "" else "failed") == "failed") {
@@ -93,7 +96,11 @@ internal class ActionSendRequest(
         this.resp.complete(resp)
     }
 
-    companion object {
-        val mutex = Mutex()
+    fun disconnected() {
+        resp.complete(JsonObject().apply {
+            addProperty("status", "failed")
+            addProperty("retcode", -1)
+            addProperty("message", "WebSocket disconnected before response")
+        })
     }
 }

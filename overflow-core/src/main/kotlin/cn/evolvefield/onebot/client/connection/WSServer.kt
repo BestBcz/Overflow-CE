@@ -55,6 +55,7 @@ internal class WSServer(
     }
 
     internal var botConsumer: suspend (Bot) -> Unit = {}
+    override val eventMutex = Mutex()
     override val eventsHolder: MutableMap<Long, MutableList<EventHolder>> = mutableMapOf()
     private val bots = hashMapOf<WebSocket, Bot>()
     // 通过使 ConnectionBox 互不相等，使得当 bot 重新上线时，botChannel 推送成功。
@@ -134,12 +135,14 @@ internal class WSServer(
     override fun onMessage(conn: WebSocket, message: String) = onReceiveMessage(message)
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
-        logger.info(
-            "▌ 反向 WebSocket 客户端连接因 {} 已关闭 (关闭码: {})",
-            reason.ifEmpty { "未知原因" },
-            CloseCode.valueOf(code) ?: code
-        )
-        unlockMutex()
+        actionHandler.onDisconnect(conn)
+        logGuard.write {
+            logger.info(
+                "▌ 反向 WebSocket 客户端连接因 {} 已关闭 (关闭码: {})",
+                reason.ifEmpty { "未知原因" },
+                CloseCode.valueOf(code) ?: code
+            )
+        }
         scope.launch {
             muteX.withLock {
                 bots.remove(conn)?.also {

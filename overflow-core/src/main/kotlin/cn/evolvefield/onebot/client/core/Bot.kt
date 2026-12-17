@@ -22,6 +22,7 @@ import cn.evolvefield.onebot.sdk.response.misc.*
 import cn.evolvefield.onebot.sdk.util.*
 import com.google.gson.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import me.him188.kotlin.jvm.blocking.bridge.JvmBlockingBridge
 import org.java_websocket.WebSocket
 import top.mrxiaom.overflow.action.ActionContext
@@ -64,6 +65,7 @@ internal class Bot(
         get() = onebot
     val channel: WebSocket
         get() = conn
+    internal val sendMutex = Mutex()
     private var idInternal: Long = 0
     val id: Long
         get() = idInternal

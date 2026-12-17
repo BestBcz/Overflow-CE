@@ -3,12 +3,12 @@ package cn.evolvefield.onebot.client.connection
 import cn.evolvefield.onebot.client.handler.ActionHandler
 import cn.evolvefield.onebot.client.handler.EventBus
 import cn.evolvefield.onebot.client.handler.EventHolder
-import cn.evolvefield.onebot.client.util.ActionSendRequest
 import cn.evolvefield.onebot.client.util.OnebotException
 import cn.evolvefield.onebot.sdk.util.ignorable
 import cn.evolvefield.onebot.sdk.util.nullableInt
 import com.google.gson.JsonParser
 import com.google.gson.JsonSyntaxException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -21,6 +21,8 @@ internal interface IAdapter {
     val scope: CoroutineScope
     val actionHandler: ActionHandler
     val logger: Logger
+    val eventMutex: Mutex
+    val logGuard get() = actionHandler.logGuard
     val eventsHolder: MutableMap<Long, MutableList<EventHolder>>
 
     fun onReceiveMessage(message: String) {
@@ -28,10 +30,10 @@ internal interface IAdapter {
             val json = JsonParser.parseString(message).asJsonObject
             if (json.ignorable(META_EVENT, "") != HEART_BEAT) { // 过滤心跳
                 val echo = json.nullableInt("echo", null)
-                if (echo != null) {
-                    logger.debug("[Recv][$echo] <-- {}", json.toString())
-                } else {
-                    logger.debug("[Recv] <-- {}", json.toString())
+                val payload = json.toString()
+                logGuard.write {
+                    if (echo != null) logger.debug("[Recv][$echo] <-- {}", payload)
+                    else logger.debug("[Recv] <-- {}", payload)
                 }
 
                 if (json.has(API_RESULT_KEY)) { // 接口回调
@@ -68,21 +70,15 @@ internal interface IAdapter {
     }
 
     private suspend fun handleEvent(holder: EventHolder) { // 处理事件
-        mutex.withLock {
+        eventMutex.withLock {
             withTimeoutOrNull(processTimeout) {
                 runCatching {
                     holder.onReceive()
                 }.onFailure {
+                    if (it is CancellationException || it is Error) throw it
                     logger.error("处理 Onebot 事件时出现异常: ", it)
                 }
             } ?: throw IllegalStateException("事件处理超时: ${holder.event.json}")
-        }
-    }
-
-    fun unlockMutex() {
-        runCatching {
-            if (mutex.isLocked) mutex.unlock()
-            if (ActionSendRequest.mutex.isLocked) ActionSendRequest.mutex.unlock()
         }
     }
 
@@ -94,6 +90,5 @@ internal interface IAdapter {
         val processTimeout by lazy {
             System.getProperty("overflow.timeout-process")?.toLongOrNull() ?: 20000L
         }
-        val mutex = Mutex()
     }
 }
