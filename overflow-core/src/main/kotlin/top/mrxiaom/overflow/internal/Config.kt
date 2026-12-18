@@ -57,6 +57,8 @@ data class Config(
     var resourceCache: CacheConfig = CacheConfig(),
     @SerialName("drop_events_before_connected")
     var dropEventsBeforeConnected: Boolean = true,
+    @SerialName("retry_max_wait_mills")
+    var retryMaxWaitMills: Long = 0,
 ) {
     internal val connections: List<IConnection> by lazy {
         connectionsRaw.map { element ->
@@ -151,6 +153,8 @@ internal data class ConnWebSocket(
     var host: String,
     @SerialName("token")
     var token: String = "",
+    @SerialName("retry_max_wait_mills")
+    var retryMaxWaitMills: Long? = null,
     // 以下为通用参数
     @SerialName("no_platform")
     var noPlatform: Boolean? = null,
@@ -185,8 +189,10 @@ internal data class ConnWebSocket(
         conn.useGroupUploadEventForFileMessage,
         conn.dropEventsBeforeConnected,
     ) {
+        internal val retryMaxWaitMills = conn.retryMaxWaitMills ?: config.retryMaxWaitMills
+
         override fun botBuilder(): BotBuilder {
-            val builder = BotBuilder.positive(conn.host)
+            val builder = BotBuilder.positive(conn.host).retryMaxWaitMills(retryMaxWaitMills)
             if (conn.token.isNotBlank()) builder.token(conn.token)
             return builder
         }

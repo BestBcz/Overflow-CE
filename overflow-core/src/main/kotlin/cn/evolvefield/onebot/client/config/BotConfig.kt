@@ -61,7 +61,10 @@ class BotConfig(
      * 比如 go-cqhttp 会在连接之后，在 Overflow 获取到 Bot 信息之前，推送以前未收到的消息。如果开启此项，则丢弃这些消息
      */
     val dropEventsBeforeConnected: Boolean = true,
-    val parentJob: Job? = null
+    val parentJob: Job? = null,
+    val retryMaxWaitMills: Long = 0,
+    internal val handshakeTimeoutMillis: Int = 15_000,
+    internal val loginTimeoutMillis: Long = 10_000
 ) {
     val isInReverseMode get() = reversedPort in 1..65535
 }

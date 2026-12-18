@@ -6,6 +6,7 @@ import cn.evolvefield.onebot.client.handler.EventHolder
 import cn.evolvefield.onebot.client.util.OnebotException
 import cn.evolvefield.onebot.sdk.util.ignorable
 import cn.evolvefield.onebot.sdk.util.nullableInt
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonSyntaxException
 import kotlinx.coroutines.CancellationException
@@ -37,7 +38,7 @@ internal interface IAdapter {
                 }
 
                 if (json.has(API_RESULT_KEY)) { // 接口回调
-                    actionHandler.onReceiveActionResp(json)
+                    onActionResponse(json)
                 } else {
                     val holder = EventBus.matchHandlers(message)
                     val botId = holder.event.selfId
@@ -60,6 +61,8 @@ internal interface IAdapter {
             logger.error("解析异常: {}", e.info)
         }
     }
+
+    fun onActionResponse(json: JsonObject) = actionHandler.onReceiveActionResp(json)
 
     fun afterLoginInfoFetch(bot: cn.evolvefield.onebot.client.core.Bot) {
         val events = eventsHolder.remove(bot.id) ?: return

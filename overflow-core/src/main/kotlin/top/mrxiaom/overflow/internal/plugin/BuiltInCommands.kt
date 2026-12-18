@@ -2,6 +2,7 @@
 
 package top.mrxiaom.overflow.internal.plugin
 
+import cn.evolvefield.onebot.client.connection.WSClient
 import net.mamoe.mirai.Bot
 import net.mamoe.mirai.console.MiraiConsole
 import net.mamoe.mirai.console.MiraiConsoleImplementation
@@ -21,7 +22,6 @@ import net.mamoe.mirai.console.util.renderMUNum
 import net.mamoe.mirai.console.util.renderMemoryUsageNumber
 import net.mamoe.mirai.console.util.sendAnsiMessage
 import net.mamoe.mirai.contact.remarkOrNick
-import org.java_websocket.client.WebSocketClient
 import org.java_websocket.framing.CloseFrame
 import org.java_websocket.server.WebSocketServer
 import top.mrxiaom.overflow.BotBuilder
@@ -49,6 +49,16 @@ internal object BuiltInCommands {
     ) {
 
         @SubCommand
+        @Description("查看 OneBot 连接、心跳和重连状态")
+        suspend fun CommandSender.status() {
+            val lines = WSClient.activeStatuses().sortedBy { it.account }.map { it.describe() } +
+                Bot.instances.filter { it.asOnebot.impl.channel !is WSClient }.map {
+                    "反向 WS · Bot ${it.id} · ${if (it.isOnline) "已连接" else "未连接"}"
+                }
+            sendMessage(lines.joinToString("\n\n").ifEmpty { "暂无活动的 OneBot 连接" })
+        }
+
+        @SubCommand
         @Description("查看在线 Bot 列表")
         suspend fun CommandSender.bots() {
             sendMessage(Bot.instances.joinToString { it.id.toString() })
@@ -68,14 +78,14 @@ internal object BuiltInCommands {
         suspend fun CommandSender.reconnect(
             @Name("QQ号") qq: Long? = null
         ) {
-            if (Bot.instances.isEmpty()) startWithConfig()
+            if (Bot.instances.isEmpty() && WSClient.activeStatuses().isEmpty()) startWithConfig()
             else Bot.instances.filter { qq == null || it.id == qq }.forEach {
                 when (val channel = it.asOnebot.impl.channel) {
-                    is WebSocketClient -> channel.reconnectBlocking()
+                    is WSClient -> channel.requestReconnect()
                     is WebSocketServer -> channel.close(CloseFrame.NORMAL, "主动关闭 (重连)")
                 }
             }
-            sendMessage("重新连接执行完成")
+            sendMessage("已处理重连请求，请使用 /overflow status 查看连接状态")
         }
 
         @SubCommand
@@ -96,6 +106,8 @@ internal object BuiltInCommands {
                 it.retryTimes(config.retryTimes)
                 it.retryWaitMills(config.retryWaitMills)
                 it.retryRestMills(config.retryRestMills)
+                it.retryMaxWaitMills(config.retryMaxWaitMills)
+                it.heartbeatCheckSeconds(config.heartbeatCheckSeconds)
                 it.overrideLogger(oneBotLogger)
             }.connect()
 

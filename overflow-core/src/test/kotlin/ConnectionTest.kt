@@ -1,11 +1,15 @@
 import cn.evolvefield.onebot.client.config.BotConfig
+import cn.evolvefield.onebot.client.connection.ConnectionPhase
 import cn.evolvefield.onebot.client.connection.WSClient
 import cn.evolvefield.onebot.client.handler.ActionHandler
 import com.google.gson.JsonParser
 import kotlinx.coroutines.*
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import net.mamoe.mirai.event.events.GroupMessageEvent
 import net.mamoe.mirai.utils.BotConfiguration
 import org.java_websocket.WebSocket
+import org.java_websocket.framing.Framedata
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
 import org.junit.jupiter.api.AfterEach
@@ -14,6 +18,8 @@ import org.junit.jupiter.api.io.TempDir
 import org.slf4j.Logger
 import org.slf4j.helpers.NOPLogger
 import top.mrxiaom.overflow.action.ActionContext
+import top.mrxiaom.overflow.internal.Config
+import top.mrxiaom.overflow.internal.asOnebot
 import top.mrxiaom.overflow.internal.contact.BotWrapper.Companion.wrap
 import top.mrxiaom.overflow.internal.utils.LoggerInFolder
 import top.mrxiaom.overflow.internal.utils.SLF4JAdapterLogger
@@ -21,6 +27,7 @@ import top.mrxiaom.overflow.internal.utils.getCurrentDate
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -36,11 +43,20 @@ class ConnectionTest {
     private val ready = CompletableDeferred<Unit>()
     private val held = CompletableDeferred<Int>()
     private val holdCount = AtomicInteger()
+    private val logins = LinkedBlockingQueue<Int>()
+    private val pings = AtomicInteger()
+    @Volatile private var loginId = 42L
+    @Volatile private var holdLogin = false
+    @Volatile private var dropPong = false
     private val server = object : WebSocketServer(InetSocketAddress("127.0.0.1", 0), 1) {
         override fun onStart() { ready.complete(Unit) }
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) { opened.add(conn) }
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {}
         override fun onError(conn: WebSocket?, ex: Exception) { ready.completeExceptionally(ex) }
+        override fun onWebsocketPing(conn: WebSocket, frame: Framedata) {
+            pings.incrementAndGet()
+            if (!dropPong) super.onWebsocketPing(conn, frame)
+        }
         override fun onMessage(conn: WebSocket, message: String) {
             val req = JsonParser.parseString(message).asJsonObject
             val echo = req["echo"].asInt
@@ -51,10 +67,15 @@ class ConnectionTest {
                     return
                 }
                 "get_friend_list" -> "[]"
+                "get_version_info" -> """{"protocol_version":"v11","app_name":"mock","app_version":"1"}"""
                 "get_group_list" -> """[{"group_id":4,"group_name":"test"}]"""
                 "get_group_member_list" -> """[{"group_id":4,"user_id":3,"nickname":"member"},
                     {"group_id":4,"user_id":42,"nickname":"bot","role":"owner"}]"""
-                "get_login_info" -> """{"user_id":42,"nickname":"test"}"""
+                "get_login_info" -> {
+                    logins.add(echo)
+                    if (holdLogin) return
+                    """{"user_id":$loginId,"nickname":"test"}"""
+                }
                 "send_group_msg" -> {
                     val id = req["params"].asJsonObject["message"].asString.removePrefix("reply-").toInt()
                     """{"message_id":${100 + id}}"""
@@ -75,9 +96,11 @@ class ConnectionTest {
 
     private fun client(
         logger: Logger = NOPLogger.NOP_LOGGER,
-        times: Int = 2, wait: Long = 120, rest: Long = -1, parent: Job? = null
+        times: Int = 2, wait: Long = 120, rest: Long = -1, parent: Job? = null,
+        heartbeat: Int = 60, loginTimeout: Long = 10_000
     ): WSClient {
-        val config = BotConfig(parentJob = parent, dropEventsBeforeConnected = false)
+        val config = BotConfig(parentJob = parent, dropEventsBeforeConnected = false,
+            heartbeatCheckSeconds = heartbeat, loginTimeoutMillis = loginTimeout)
         return WSClient(scope, config, URI("ws://127.0.0.1:${server.port}"), logger,
             ActionHandler(parent, logger), times, wait, rest).also { clients.add(it) }
     }
@@ -89,6 +112,239 @@ class ConnectionTest {
         clients.forEach { it.close() }
         scope.cancel()
         if (ready.isCompleted) server.stop(1000)
+    }
+
+    @Test
+    fun reconnectVerifiesOriginalAccountBeforeSending() = runBlocking {
+        start()
+        val ws = client()
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        bot.getLoginInfo()
+        assertNotNull(logins.poll())
+        holdLogin = true
+        peer().close()
+        val second = peer()
+        val echo = assertNotNull(logins.poll(2, TimeUnit.SECONDS))
+        assertEquals(ConnectionPhase.VERIFYING, ws.status().phase)
+        second.send(reply(echo - 1, """{"user_id":42}"""))
+        assertFalse(ws.isOpen)
+        assertEquals("failed", bot.actionHandler.action(bot, ActionContext("hold"))["status"].asString)
+        assertEquals(0, holdCount.get())
+        second.send(reply(echo, """{"user_id":42}"""))
+        withTimeout(2000) { while (!ws.isOpen) delay(10) }
+        assertEquals(42L, bot.id)
+        val status = ws.status()
+        assertEquals(ConnectionPhase.ONLINE, status.phase)
+        assertEquals(1L, status.reconnects)
+        assertEquals(0, status.retryCount)
+        assertNotNull(status.lastReceived)
+        assertNotNull(status.lastResponse)
+        assertNotNull(status.lastSent)
+        assertTrue(status.describe().contains("Bot 42"))
+    }
+
+    @Test
+    fun wrongAccountDoesNotResetRetryLimit() = runBlocking {
+        start()
+        val ws = client(times = 2, wait = 50)
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        bot.getLoginInfo()
+        logins.clear()
+        loginId = 99
+        peer().close()
+        repeat(2) {
+            peer()
+            assertNotNull(logins.poll(2, TimeUnit.SECONDS))
+        }
+        assertNull(opened.poll(500, TimeUnit.MILLISECONDS))
+        assertFalse(ws.isOpen)
+        assertEquals(42L, bot.id)
+    }
+
+    @Test
+    fun silentHealthyConnectionSurvivesAndMissingPongRecovers() = runBlocking {
+        start()
+        val ws = client(heartbeat = 1)
+        assertTrue(ws.connectSuspend())
+        val original = peer()
+        withTimeout(4000) { while (pings.get() < 2) delay(20) }
+        assertTrue(original.isOpen)
+        assertNotNull(ws.status().lastPong)
+        dropPong = true
+        val recovered = peer()
+        dropPong = false
+        assertNotSame(original, recovered)
+        withTimeout(2000) { while (!ws.isOpen) delay(10) }
+        assertTrue(ws.isOpen)
+        assertTrue(ws.status().lastClose.orEmpty().contains("Pong 超时"))
+    }
+
+    @Test
+    fun configuredBackoffReachesTheLiveConnection() = runBlocking {
+        start()
+        assertSame(testOverflow, net.mamoe.mirai.Mirai)
+        val config = Json.decodeFromString<Config>("""{
+            "retry_wait_mills": 100, "retry_max_wait_mills": 1000,
+            "connections": [{"enable":true,"type":"websocket","host":"ws://127.0.0.1:${server.port}",
+                             "retry_max_wait_mills": 180, "heartbeat_check_seconds": 0}]
+        }""")
+        val bot = assertNotNull(withTimeout(4000) {
+            config.connections.single().connect(job = scope.coroutineContext.job)
+        })
+        try {
+            val ws = bot.asOnebot.impl.channel as WSClient
+            assertEquals(180L, bot.asOnebot.impl.config.retryMaxWaitMills)
+            assertEquals(0, ws.status().heartbeatSeconds)
+            loginId = 99
+            peer().close()
+            peer()
+            val start = System.nanoTime()
+            peer()
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) >= 155)
+            withTimeout(2000) { while (ws.status().retryCount < 3) delay(5) }
+            loginId = 42
+            peer()
+            withTimeout(2000) { while (!ws.isOpen) delay(10) }
+            assertEquals(0, ws.status().retryCount)
+        } finally {
+            bot.close()
+        }
+    }
+
+    @Test
+    fun pongAloneCannotHideStalledOneBot() = runBlocking {
+        start()
+        val ws = client(heartbeat = 1, loginTimeout = 250)
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        bot.getLoginInfo()
+        logins.clear()
+        peer()
+        holdLogin = true
+        assertNotNull(logins.poll(5, TimeUnit.SECONDS))
+        assertNotNull(logins.poll(2, TimeUnit.SECONDS))
+        assertTrue(ws.isOpen)
+        holdLogin = false
+        peer()
+        withTimeout(2000) { while (!ws.isOpen) delay(10) }
+        assertTrue(pings.get() >= 2)
+        assertTrue(ws.status().lastClose.orEmpty().contains("OneBot 连续两次未响应"))
+        assertEquals(42L, bot.id)
+    }
+
+    @Test
+    fun healthyIdleBotAnswersProbeWithoutReconnecting() = runBlocking {
+        start()
+        val ws = client(heartbeat = 1, loginTimeout = 350)
+        assertTrue(ws.connectSuspend())
+        val original = peer()
+        val bot = ws.createBot()
+        bot.getLoginInfo()
+        logins.clear()
+        val initial = assertNotNull(ws.status().lastResponse)
+        assertTrue(assertNotNull(logins.poll(5, TimeUnit.SECONDS)) < 0)
+        withTimeout(1500) { while (ws.status().lastResponse == initial) delay(10) }
+        assertNull(opened.poll(1200, TimeUnit.MILLISECONDS))
+        assertTrue(original.isOpen)
+        assertTrue(ws.isOpen)
+        assertEquals(0L, ws.status().reconnects)
+        assertTrue(logins.isEmpty())
+    }
+
+    @Test
+    fun failedBotInitializationDoesNotLeaveAWatchdog() = runBlocking {
+        start()
+        val ws = client()
+        assertTrue(ws.connectSuspend())
+        peer()
+        ws.botConsumer = { error("初始化失败") }
+        assertFailsWith<IllegalStateException> { ws.createBot() }
+        assertTrue(WSClient.activeStatuses().isEmpty())
+        assertNull(opened.poll(600, TimeUnit.MILLISECONDS))
+        assertEquals(ConnectionPhase.STOPPED, ws.status().phase)
+    }
+
+    @Test
+    fun stalledHttpUpgradeHasBoundedLifetime() = runBlocking {
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+            val logger = NOPLogger.NOP_LOGGER
+            val ws = WSClient(scope, BotConfig(handshakeTimeoutMillis = 300), URI("ws://127.0.0.1:${listener.localPort}"),
+                logger, ActionHandler(null, logger), retryTimes = 0)
+            clients.add(ws)
+            val result = async(Dispatchers.IO) { ws.connectSuspend() }
+            listener.soTimeout = 3000
+            listener.accept().use {
+                assertFalse(withTimeout(3000) { result.await() })
+                assertTrue(ws.status().lastClose.orEmpty().contains("握手超时"))
+                assertEquals(ConnectionPhase.STOPPED, ws.status().phase)
+            }
+        }
+    }
+
+    @Test
+    fun cancelledRetryWorkerIsRecoveredOnceByWatchdog() = runBlocking {
+        start()
+        val waits = AtomicInteger()
+        val logger = object : Logger by NOPLogger.NOP_LOGGER {
+            override fun warn(msg: String) {
+                if (waits.incrementAndGet() == 1) throw CancellationException("模拟等待任务中断")
+            }
+        }
+        val ws = client(logger, times = 1, wait = 100)
+        assertTrue(ws.connectSuspend())
+        peer().close()
+        peer()
+        assertNull(opened.poll(600, TimeUnit.MILLISECONDS))
+        assertEquals(2, waits.get())
+        assertEquals(1L, ws.status().reconnects)
+        assertTrue(ws.isOpen)
+    }
+
+    @Test
+    fun manualReconnectSkipsWaitAndDoesNotExposePeerReason() = runBlocking {
+        start()
+        val ws = client(wait = 30_000, heartbeat = 0)
+        assertTrue(ws.connectSuspend())
+        peer().close(1000, "access_token=mock-secret")
+        withTimeout(2000) { while (ws.status().phase != ConnectionPhase.WAITING) delay(10) }
+        val text = ws.status().describe()
+        assertFalse(text.contains("mock-secret"))
+        assertTrue(text.contains("心跳 已禁用"))
+        assertTrue(ws.requestReconnect())
+        peer()
+        withTimeout(2000) { while (!ws.isOpen) delay(10) }
+        assertTrue(ws.requestReconnect())
+        peer()
+        assertNull(opened.poll(1200, TimeUnit.MILLISECONDS))
+        assertEquals(0, pings.get())
+        assertEquals(2, ws.status().reconnects)
+        ws.close()
+        assertFalse(ws.requestReconnect())
+        assertTrue(WSClient.activeStatuses().isEmpty())
+    }
+
+    @Test
+    fun verificationTimeoutUsesRemainingRetriesAndRespectsCancellation() = runBlocking {
+        start()
+        val parent = Job()
+        val ws = client(times = 2, wait = 100, parent = parent, heartbeat = 0, loginTimeout = 200)
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        bot.getLoginInfo()
+        logins.clear()
+        holdLogin = true
+        peer().close()
+        repeat(2) {
+            peer()
+            assertNotNull(logins.poll(2, TimeUnit.SECONDS))
+        }
+        assertEquals(2, ws.status().retryCount)
+        assertTrue(ws.status().lastClose.orEmpty().contains("登录核验超时"))
+        parent.cancel()
+        assertNull(opened.poll(800, TimeUnit.MILLISECONDS))
+        assertEquals(ConnectionPhase.STOPPED, ws.status().phase)
     }
 
     @Test

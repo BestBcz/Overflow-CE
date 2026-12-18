@@ -11,6 +11,7 @@
 | `use_cq_code`                  | `false`               | 发送消息时，是否使用 CQ 码格式                                                                                    |
 | `retry_times`                  | `5`                   | 正向WS断开连接后重连尝试次数，设为 `-1` 禁用自动重连                                                                       |
 | `retry_wait_mills`             | `5000`                | 每次重连之间的间隔时间 (毫秒)                                                                                     |
+| `retry_max_wait_mills`         | `0`                   | 1.1.2 起，正向重连等待的上限（毫秒）。设置为大于基础间隔的值启用指数退避，否则保持固定间隔。 |
 | `retry_rest_mills`             | `60000`               | 重连次数用完后，等待多长时间 (毫秒) 后，重置次数再进行重连。设为 `-1` 禁用此功能                                                        |
 | `heartbeat_check_seconds`      | `60`                  | WebSocket 心跳策略检查时间 (秒)，设为 `0` 关闭心跳策略                                                                 |
 | `resource_cache`               | -                     | 媒体消息（图片、语音、短视频）自动下载缓存配置，更详细的信息请见下方                                                                   |
@@ -35,11 +36,14 @@
 | `use_cq_code`                  | 与根配置相同  | 与根配置相同     |
 | `retry_times`                  | 与根配置相同  | 与根配置相同     |
 | `retry_wait_mills`             | 与根配置相同  | 与根配置相同     |
+| `retry_max_wait_mills`         | 与根配置相同  | 仅正向连接生效。单条连接可设为 `0` 恢复固定间隔。 |
 | `retry_rest_mills`             | 与根配置相同  | 与根配置相同     |
 | `heartbeat_check_seconds`      | 与根配置相同  | 与根配置相同     |
 | `drop_events_before_connected` | 与根配置相同  | 与根配置相同     |
 
 ### 正向 WebSocket
+
+1.1.2 的心跳、登录核验、重连示例和状态命令见[连接恢复说明](connection-recovery.md)。
 
 当 `type` 的值为 `websocket` 时，该连接配置是一个正向 WebSocket 配置，额外有以下配置可用
 

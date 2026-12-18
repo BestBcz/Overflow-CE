@@ -32,6 +32,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import top.mrxiaom.overflow.BuildConstants
 import top.mrxiaom.overflow.IBotStarter
+import top.mrxiaom.overflow.RetryPolicyStarter
 import top.mrxiaom.overflow.OverflowAPI
 import top.mrxiaom.overflow.OverflowAPI.Companion.logger
 import top.mrxiaom.overflow.contact.RemoteBot
@@ -288,7 +289,11 @@ class Overflow : IMirai, CoroutineScope, LowLevelApiAccessor, OverflowAPI {
         return Bot.getInstanceOrNull(botImpl.id)
     }
 
-    override val botStarter: IBotStarter = object : IBotStarter {
+    override val botStarter: IBotStarter = Starter(0)
+
+    private inner class Starter(private val retryMaxWaitMills: Long) : RetryPolicyStarter {
+        override fun withRetryMaxWaitMills(max: Long): IBotStarter = Starter(max)
+
         override suspend fun start(
             url: String,
             reversedPort: Int,
@@ -318,6 +323,7 @@ class Overflow : IMirai, CoroutineScope, LowLevelApiAccessor, OverflowAPI {
                 dropEventsBeforeConnected = dropEventsBeforeConnected,
                 retryTimes = retryTimes,
                 retryWaitMills = retryWaitMills,
+                retryMaxWaitMills = retryMaxWaitMills,
                 retryRestMills = retryRestMills,
                 heartbeatCheckSeconds = heartbeatCheckSeconds,
                 parentJob = parentJob

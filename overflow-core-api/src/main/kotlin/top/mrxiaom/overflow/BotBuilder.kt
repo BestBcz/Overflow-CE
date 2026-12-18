@@ -34,6 +34,13 @@ public class BotBuilder private constructor(
     },
     private var workingDir: (Long.() -> File)? = null,
 ) {
+    private var retryMaxWaitMills = 0L
+
+    /** 正向连接每轮重试间隔逐次翻倍，直到此上限（毫秒）。0 保留固定间隔。 */
+    public fun retryMaxWaitMills(max: Long): BotBuilder = apply {
+        retryMaxWaitMills = max
+    }
+
     /**
      * 设置用于连接时鉴权的 token
      *
@@ -176,7 +183,11 @@ public class BotBuilder private constructor(
      */
     @JvmBlockingBridge
     public suspend fun connect(): Bot? {
-        return OverflowAPI.get().botStarter.start(
+        val starter = OverflowAPI.get().botStarter
+        val configured = if (retryMaxWaitMills > 0 && starter is RetryPolicyStarter) {
+            starter.withRetryMaxWaitMills(retryMaxWaitMills)
+        } else starter
+        return configured.start(
             url = url,
             reversedPort = reversedPort,
             token = token,
@@ -212,6 +223,11 @@ public class BotBuilder private constructor(
             return BotBuilder().also { it.reversedPort = port }
         }
     }
+}
+
+/** 扩展重试配置，保留旧版 IBotStarter.start 的二进制签名。 */
+interface RetryPolicyStarter : IBotStarter {
+    fun withRetryMaxWaitMills(max: Long): IBotStarter
 }
 
 interface IBotStarter {

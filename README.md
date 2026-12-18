@@ -15,7 +15,20 @@
 
 Overflow-CE 是 [MrXiaoM/Overflow](https://github.com/MrXiaoM/Overflow) 的社区维护分支，沿用上游许可证、包名、Mirai 服务发现和数据目录。
 
-**[下载最新版](https://github.com/BestBcz/Overflow-CE/releases/latest)** · [迁移与回滚](docs/Overflow-CE.md) · [配置说明](docs/configuration.md) · [开发文档](docs/dev/README.md)
+**[下载最新版](https://github.com/BestBcz/Overflow-CE/releases/latest)** · [连接恢复](docs/connection-recovery.md) · [配置说明](docs/configuration.md) · [迁移与回滚](docs/Overflow-CE.md) · [开发文档](docs/dev/README.md)
+
+## 1.1.2 连接恢复
+
+**从 1.1.1 升级可直接沿用 `overflow.json`。** [下载 1.1.2 完整 JAR](https://github.com/BestBcz/Overflow-CE/releases/download/v1.1.2/overflow-core-all-1.1.2-all.jar) · [SHA-256 校验文件](https://github.com/BestBcz/Overflow-CE/releases/download/v1.1.2/overflow-core-all-1.1.2-all.jar.sha256)
+
+正向 WebSocket 连续 3 个心跳周期没有 OneBot 回执时，核心会调用只读接口 `get_login_info` 检查协议端。重连后会先核验原 Bot 账号，再恢复业务请求。默认仍按固定间隔重试，也可[启用指数退避](docs/connection-recovery.md#可选的指数退避)。
+
+| Mirai Console 命令 | 用途 |
+| --- | --- |
+| `/overflow status` | 查看连接阶段、最近收发、OneBot 回执、Pong、断线原因和重连次数 |
+| `/overflow reconnect <账号>` | 立即重连指定的正向连接。将 `<账号>` 换成 Bot 的数字 ID |
+
+使用 Koishi 时，以上检查覆盖 Overflow 到 Koishi 的连接。QQ 网关的在线状态需在 Koishi 侧确认。
 
 ## 安装与升级
 
@@ -25,13 +38,7 @@ Overflow-CE 是 [MrXiaoM/Overflow](https://github.com/MrXiaoM/Overflow) 的社�
 2. 停止实例，备份核心、启动配置和数据。在 Mirai Console 2.16.0 的类库目录中替换原核心，确保只加载一个核心实现。请勿放入 `plugins` 目录。首次部署可参考[手动安装说明](docs/install/Raw.md)。
 3. 按 [OneBot 连接说明](docs/UserManual.md#连接) 配置地址与令牌。启动后验证群消息接收、发送回执和断线重连。
 
-## 1.1.1 更新
-
-- 文件被占用或无法写入时，群消息和回执仍可处理。控制台保留输出，文件恢复可写后从下一条日志继续记录。
-- 正向 WebSocket 断开后按配置重连。重复关闭通知不会触发并行重试，主动关闭会取消等待中的重试。
-- 断线清理只处理当前连接的待响应请求，其他连接可以继续收发。
-
-完整变更和本地构建命令见 [1.1.1 维护说明](docs/Overflow-CE.md)。
+更多信息见 [1.1.2 发布说明](https://github.com/BestBcz/Overflow-CE/releases/tag/v1.1.2)、[本地构建和验证](docs/connection-recovery.md#本地构建和验证)及 [1.1.1 日志容错与重连修复](docs/Overflow-CE.md)。
 
 ## 兼容性说明
 
