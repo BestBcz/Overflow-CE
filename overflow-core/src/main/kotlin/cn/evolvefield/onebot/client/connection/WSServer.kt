@@ -132,7 +132,7 @@ internal class WSServer(
         }
     }
 
-    override fun onMessage(conn: WebSocket, message: String) = onReceiveMessage(message)
+    override fun onMessage(conn: WebSocket, message: String) = onReceiveMessage(message, conn)
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
         actionHandler.onDisconnect(conn)

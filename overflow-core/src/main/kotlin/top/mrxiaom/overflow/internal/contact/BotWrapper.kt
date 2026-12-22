@@ -249,28 +249,24 @@ internal class BotWrapper private constructor(
         implBot.channel.send(message)
     }
 
-    suspend fun sendMessageCommon(contact: CanSendMessage, messageChain: MessageChain): Pair<IntArray, Throwable?> {
-        var throwable: Throwable? = null
-        val messageIds = runCatching {
+    suspend fun sendMessageCommon(contact: CanSendMessage, messageChain: MessageChain): Result<IntArray> {
+        return try {
             if (contact !is Contact) {
                 throw IllegalArgumentException("'contact' is not implemented 'net.mamoe.mirai.Contact'")
             }
             val forward = messageChain.findForwardMessage()
-            if (forward != null) {
-                val data = OnebotMessages.sendForwardMessage(contact, forward)
-                data.safeMessageIds(this)
+            val data = if (forward != null) {
+                OnebotMessages.sendForwardMessage(contact, forward)
             } else {
                 val msg = Overflow.instance.serializeMessage(this, messageChain)
-                val data = contact.sendToOnebot(msg)
-                data.safeMessageIds(this)
+                contact.sendToOnebot(msg)
             }
-        }.onFailure {
-            throwable = it
-        }.getOrElse { intArrayOf() }
-        if (throwable != null) {
-            logger.warning(throwable)
+            Result.success(data.safeMessageIds(this))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
-        return messageIds to throwable
     }
 
     override fun toString(): String = "Bot($id)"

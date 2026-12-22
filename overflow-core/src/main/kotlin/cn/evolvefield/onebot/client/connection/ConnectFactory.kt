@@ -61,8 +61,7 @@ internal class ConnectFactory private constructor(
             if (e is CancellationException) {
                 logger.info("▌ 连接请求已取消 ┈━═☆")
             } else {
-                logger.error("▌ {} 连接错误，请检查服务端是否开启 ┈━═☆", url)
-                logger.error("▌ 错误信息: {}: {}", e.javaClass.simpleName, e.message)
+                logger.error("▌ WebSocket 连接错误，请检查服务端是否开启 ({})", e.javaClass.simpleName)
             }
         }
         return ws

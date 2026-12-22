@@ -61,15 +61,17 @@ internal class StrangerWrapper(
             throw EventCancelledException("消息发送已被取消")
 
         val messageChain = event.message.toMessageChain()
-        val (messageIds, throwable) = bot.sendMessageCommon(this, messageChain)
-        val receipt = strangerMsg(messageIds, messageChain).receipt(this)
+        val result = bot.sendMessageCommon(this, messageChain).map { ids ->
+            strangerMsg(ids, messageChain).receipt(this)
+        }
         StrangerMessagePostSendEvent(
             target = this,
             message = messageChain,
-            exception = throwable,
-            receipt = receipt.takeIf { throwable == null }
+            exception = result.exceptionOrNull(),
+            receipt = result.getOrNull()
         ).broadcast()
 
+        val receipt = result.getOrThrow()
         bot.logger.verbose("Stranger($id) <- $messageChain")
 
         return receipt

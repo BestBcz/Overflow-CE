@@ -118,7 +118,7 @@ internal class Bot(
         if (groupId != null) params.addProperty("group_id", groupId)
         params.addMessage("message", msg)
         params.addProperty("auto_escape", autoEscape)
-        val result = actionHandler.action(this, action, params)
+        val result = actionHandler.action(this, action, params, requireMessageId = true)
         return result.withToken()
     }
 
@@ -144,7 +144,7 @@ internal class Bot(
         params.addProperty("group_id", groupId)
         params.addMessage("message", msg)
         params.addProperty("auto_escape", autoEscape)
-        val result = actionHandler.action(this, action, params)
+        val result = actionHandler.action(this, action, params, requireMessageId = true)
         return result.withToken()
     }
 
@@ -939,7 +939,7 @@ internal class Bot(
             params.add("news", array)
         }
 
-        val result = actionHandler.action(this, action, params)
+        val result = actionHandler.action(this, action, params, requireMessageId = true)
         return result.withToken()
     }
     /**
@@ -1431,7 +1431,7 @@ internal class Bot(
             params.add("news", array)
         }
 
-        val result = actionHandler.action(this, action, params)
+        val result = actionHandler.action(this, action, params, requireMessageId = true)
         return result.withToken()
     }
     /**

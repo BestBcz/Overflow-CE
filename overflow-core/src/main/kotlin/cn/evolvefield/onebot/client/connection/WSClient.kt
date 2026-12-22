@@ -167,7 +167,7 @@ internal class WSClient(
         }
         logGuard.write { logger.info(if (check == null) "▌ 已连接到服务器 ┈━═☆" else "▌ 重连成功，OneBot 登录账号核验通过") }
         connectDef.complete(true)
-        check?.replay { if (isOpen) onReceiveMessage(it) }
+        check?.replay { if (isOpen) onReceiveMessage(it, this) }
     }
 
     // 物理连接成功后仍须核验原账号，避免把业务请求发送到其他 Bot。
@@ -191,7 +191,7 @@ internal class WSClient(
         lastReceived = System.currentTimeMillis()
         val check = verification
         if (check == null) {
-            if (isOpen) onReceiveMessage(message)
+            if (isOpen) onReceiveMessage(message, this)
             return
         }
         when (check.receive(message)) {
@@ -202,7 +202,7 @@ internal class WSClient(
         }
     }
 
-    override fun onActionResponse(json: JsonObject) {
+    override fun onActionResponse(json: JsonObject, source: WebSocket) {
         val result = synchronized(lifecycle) {
             val echo = json.nullableString("echo")?.toLongOrNull()
             val match = probe?.response(json) ?: LoginCheck.Result.WAIT
@@ -220,7 +220,7 @@ internal class WSClient(
         }
         when (result) {
             LoginCheck.Result.REJECTED -> connection.closeConnection(1006, "登录核验失败")
-            LoginCheck.Result.WAIT -> super.onActionResponse(json)
+            LoginCheck.Result.WAIT -> super.onActionResponse(json, source)
             else -> Unit
         }
     }

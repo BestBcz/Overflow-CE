@@ -235,7 +235,7 @@ class Overflow : IMirai, CoroutineScope, LowLevelApiAccessor, OverflowAPI {
             if (reversed) {
                 logger.info("在端口 ${botConfig.reversedPort} 开启反向 WebSocket 服务端")
             } else {
-                logger.info("连接到 WebSocket: ${botConfig.url}")
+                logger.info("连接到 WebSocket: ${botConfig.url.substringBefore('?').substringBefore('#').substringAfterLast('@')}")
             }
         }
 

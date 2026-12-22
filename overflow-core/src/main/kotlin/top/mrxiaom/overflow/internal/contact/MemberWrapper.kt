@@ -197,15 +197,17 @@ internal class MemberWrapper(
             throw EventCancelledException("消息发送已被取消")
 
         val messageChain = event.message.toMessageChain()
-        val (messageIds, throwable) = bot.sendMessageCommon(this, messageChain)
-        val receipt = tempMsg(messageIds, messageChain).receipt(this)
+        val result = bot.sendMessageCommon(this, messageChain).map { ids ->
+            tempMsg(ids, messageChain).receipt(this)
+        }
         GroupTempMessagePostSendEvent(
             target = this,
             message = messageChain,
-            exception = throwable,
-            receipt = receipt.takeIf { throwable == null }
+            exception = result.exceptionOrNull(),
+            receipt = result.getOrNull()
         ).broadcast()
 
+        val receipt = result.getOrThrow()
         bot.logger.verbose("Member(${group.id}:$id) <- $messageChain")
 
         return receipt

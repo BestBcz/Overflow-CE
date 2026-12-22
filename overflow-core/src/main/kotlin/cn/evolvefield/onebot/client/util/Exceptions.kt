@@ -7,7 +7,7 @@ class ActionFailedException(
     val app: String,
     val msg: String,
     val json: JsonObject
-): OnebotException("[$action] 请求失败: app=$app, message=$msg,\n    retJson=$json")
+): OnebotException("[$action] 请求失败 (app=$app, echo=${json["echo"]}, retcode=${json["retcode"]}) $msg")
 
 open class OnebotException(
     val info: String

@@ -2,11 +2,13 @@ import cn.evolvefield.onebot.client.config.BotConfig
 import cn.evolvefield.onebot.client.connection.ConnectionPhase
 import cn.evolvefield.onebot.client.connection.WSClient
 import cn.evolvefield.onebot.client.handler.ActionHandler
+import cn.evolvefield.onebot.client.util.ActionFailedException
 import com.google.gson.JsonParser
 import kotlinx.coroutines.*
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import net.mamoe.mirai.event.events.GroupMessageEvent
+import net.mamoe.mirai.event.events.GroupMessagePostSendEvent
 import net.mamoe.mirai.utils.BotConfiguration
 import org.java_websocket.WebSocket
 import org.java_websocket.framing.Framedata
@@ -43,6 +45,8 @@ class ConnectionTest {
     private val ready = CompletableDeferred<Unit>()
     private val held = CompletableDeferred<Int>()
     private val holdCount = AtomicInteger()
+    private val sendCount = AtomicInteger()
+    @Volatile private var sendResponse: ((Int) -> String?)? = null
     private val logins = LinkedBlockingQueue<Int>()
     private val pings = AtomicInteger()
     @Volatile private var loginId = 42L
@@ -60,6 +64,13 @@ class ConnectionTest {
         override fun onMessage(conn: WebSocket, message: String) {
             val req = JsonParser.parseString(message).asJsonObject
             val echo = req["echo"].asInt
+            if (req["action"].asString.startsWith("send_")) {
+                sendCount.incrementAndGet()
+                sendResponse?.let { response ->
+                    response(echo)?.let { conn.send(it) }
+                    return
+                }
+            }
             val data = when (req["action"].asString) {
                 "hold" -> {
                     holdCount.incrementAndGet()
@@ -97,12 +108,12 @@ class ConnectionTest {
     private fun client(
         logger: Logger = NOPLogger.NOP_LOGGER,
         times: Int = 2, wait: Long = 120, rest: Long = -1, parent: Job? = null,
-        heartbeat: Int = 60, loginTimeout: Long = 10_000
+        heartbeat: Int = 60, loginTimeout: Long = 10_000, requestTimeout: Long = ActionHandler.timeout
     ): WSClient {
         val config = BotConfig(parentJob = parent, dropEventsBeforeConnected = false,
             heartbeatCheckSeconds = heartbeat, loginTimeoutMillis = loginTimeout)
         return WSClient(scope, config, URI("ws://127.0.0.1:${server.port}"), logger,
-            ActionHandler(parent, logger), times, wait, rest).also { clients.add(it) }
+            ActionHandler(parent, logger, requestTimeout), times, wait, rest).also { clients.add(it) }
     }
 
     private fun peer() = assertNotNull(opened.poll(4, TimeUnit.SECONDS))
@@ -470,6 +481,124 @@ class ConnectionTest {
     }
 
     @Test
+    fun sendFailureIsReportedToPluginAndPostSendEvent() = runBlocking {
+        start()
+        assertSame(testOverflow, net.mamoe.mirai.Mirai)
+        val ws = client()
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot().wrap(BotConfiguration {
+            workingDir = dir
+            parentCoroutineContext = scope.coroutineContext
+        })
+        try {
+            val group = assertNotNull(bot.getGroup(4L))
+            val events = LinkedBlockingQueue<GroupMessagePostSendEvent>()
+            bot.eventChannel.parentScope(scope).subscribeAlways<GroupMessagePostSendEvent> { events.add(this) }
+            sendResponse = { reply(it) }
+            val failure = assertFailsWith<ActionFailedException> { group.sendMessage("no receipt") }
+            assertEquals("invalid_message_id", failure.json["overflow_error"].asString)
+            val failed = assertNotNull(events.poll(2, TimeUnit.SECONDS))
+            assertNull(failed.receipt)
+            assertSame(failure, failed.exception)
+            sendResponse = { """{"status":"ok","retcode":0,"echo":"$it","data":{"message_id":"-42"}}""" }
+            val sent = group.sendMessage("success")
+            assertEquals(-42, sent.source.ids.single())
+            val success = assertNotNull(events.poll(2, TimeUnit.SECONDS))
+            assertSame(sent, success.receipt)
+            assertNull(success.exception)
+            assertEquals(2, sendCount.get())
+        } finally {
+            bot.close()
+        }
+    }
+
+    @Test
+    fun privateAndForwardMessagesRejectInvalidReceipts() = runBlocking {
+        start()
+        val ws = client()
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        for (id in listOf("null", "[]", "1.2", "2147483648", "\"abc\"")) {
+            sendResponse = { reply(it, """{"message_id":$id}""") }
+            val response = bot.sendPrivateMsg(3, null, "test", false)
+            assertEquals("failed", response.status)
+            assertNull(response.data)
+        }
+        sendResponse = { """{"echo":$it,"status":"ok","retcode":100,"data":{"message_id":1}}""" }
+        val rejected = assertFailsWith<ActionFailedException> {
+            bot.sendGroupForwardMsg(4, emptyList()) { throwExceptions(true) }
+        }
+        assertEquals(100, rejected.json["retcode"].asInt)
+        assertEquals("rejected", rejected.json["overflow_error"].asString)
+        sendResponse = { """{"echo":$it,"status":"failed","retcode":1404,"message":"private detail"}""" }
+        val failed = bot.sendPrivateForwardMsg(3, emptyList())
+        assertEquals(1404, failed.retCode)
+        assertNull(failed.data)
+    }
+
+    @Test
+    fun asyncReceiptIsUnconfirmedAndRawActionsKeepTheirOwnResponseFormat() = runBlocking {
+        start()
+        val ws = client()
+        assertTrue(ws.connectSuspend())
+        val bot = ws.createBot()
+        sendResponse = { """{"echo":$it,"status":"async","retcode":1}""" }
+        val error = assertFailsWith<ActionFailedException> {
+            bot.sendPrivateMsg(3, 4, "test", false) { throwExceptions(true) }
+        }
+        assertEquals("async", error.json["overflow_error"].asString)
+        sendResponse = { reply(it, "\"res-id\"") }
+        val raw = bot.actionHandler.action(bot, ActionContext("send_group_forward_msg", true))
+        assertEquals("res-id", raw["data"].asString)
+        assertEquals(2, sendCount.get())
+    }
+
+    @Test
+    fun timeoutAndLateRepliesNeverCompleteAnotherSend() = runBlocking {
+        start()
+        val ws = client(requestTimeout = 800)
+        assertTrue(ws.connectSuspend())
+        val current = peer()
+        val bot = ws.createBot()
+        val ids = LinkedBlockingQueue<Int>()
+        sendResponse = { ids.add(it); null }
+        val failure = assertFailsWith<ActionFailedException> {
+            bot.sendGroupMsg(4, "test", false) { throwExceptions(true) }
+        }
+        assertEquals("timeout", failure.json["overflow_error"].asString)
+        val first = assertNotNull(ids.poll())
+        val next = async(Dispatchers.Default) { bot.sendGroupMsg(4, "test2", false) }
+        val second = assertNotNull(ids.poll(2, TimeUnit.SECONDS))
+        val invalid = reply(second, """{"message_id":7}""")
+        bot.actionHandler.onReceiveActionResp(JsonParser.parseString(invalid).asJsonObject, current)
+        current.send(reply(first, """{"message_id":1}"""))
+        current.send("""{"status":"ok","data":{"message_id":2}}""")
+        current.send(reply(second, """{"message_id":3}"""))
+        current.send(invalid)
+        assertEquals(3, next.await().data?.messageId)
+        assertEquals(2, sendCount.get())
+    }
+
+    @Test
+    fun callerCancellationAndClosedConnectionAreDistinct() = runBlocking {
+        start()
+        val ws = client(times = 0)
+        assertTrue(ws.connectSuspend())
+        peer()
+        val bot = ws.createBot()
+        assertNull(withTimeoutOrNull(300) { bot.actionHandler.action(bot, ActionContext("hold")) })
+        assertEquals(1, holdCount.get())
+        assertEquals(42L, bot.getLoginInfo().data?.userId)
+        ws.close()
+        withTimeout(2000) { while (ws.isOpen) delay(5) }
+        val failure = assertFailsWith<ActionFailedException> {
+            bot.sendGroupMsg(4, "test", false) { throwExceptions(true) }
+        }
+        assertEquals("closed", failure.json["overflow_error"].asString)
+        assertEquals(0, sendCount.get())
+    }
+
+    @Test
     fun disconnectCompletesPendingRequestWithoutResending() = runBlocking {
         start()
         val ws = client()
@@ -479,7 +608,9 @@ class ConnectionTest {
         val response = async(Dispatchers.Default) { bot.actionHandler.action(bot, ActionContext("hold")) }
         withTimeout(3000) { held.await() }
         first.closeConnection(1006, "test")
-        assertEquals("failed", withTimeout(2000) { response.await() }["status"].asString)
+        val failure = withTimeout(2000) { response.await() }
+        assertEquals("failed", failure["status"].asString)
+        assertEquals("disconnected", failure["overflow_error"].asString)
         peer()
         withTimeout(3000) { while (!ws.isOpen) delay(5) }
         assertEquals(42L, bot.getLoginInfo().data?.userId)

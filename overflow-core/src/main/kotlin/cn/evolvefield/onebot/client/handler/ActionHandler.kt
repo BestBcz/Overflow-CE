@@ -5,9 +5,7 @@ import cn.evolvefield.onebot.client.util.ActionFailedException
 import cn.evolvefield.onebot.client.util.ActionSendRequest
 import cn.evolvefield.onebot.sdk.util.nullableString
 import com.google.gson.JsonObject
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import org.java_websocket.WebSocket
 import org.slf4j.Logger
 import top.mrxiaom.overflow.action.ActionContext
@@ -23,7 +21,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal class ActionHandler(
     private val parent: Job?,
-    private val logger: Logger
+    private val logger: Logger,
+    private val requestTimeout: Long = timeout
 ) {
     val logGuard = LogFailureGuard()
     /**
@@ -45,58 +44,34 @@ internal class ActionHandler(
         }
     }
 
-    /**
-     * 处理响应结果
-     *
-     * @param respJson 回调结果
-     */
-    fun onReceiveActionResp(respJson: JsonObject) {
-        respJson.nullableString("echo", null)?.also { echo ->
-            // 唤醒挂起的协程
-            apiCallbackMap.remove(echo)?.onCallback(respJson) ?: run {
-                logGuard.write { logger.warn("收到了未知的 action 回应: $respJson") }
-            }
+    fun onReceiveActionResp(respJson: JsonObject, source: WebSocket) {
+        val key = respJson.nullableString("echo")
+        val request = key?.let { apiCallbackMap[it] }
+        if (request == null || request.channel !== source || !request.onCallback(respJson)) {
+            // 迟到、重复或其他反向连接的回执都不能完成当前请求。
+            val id = key?.toLongOrNull() ?: "?"
+            logGuard.write { logger.warn("忽略未匹配的 OneBot 回执 (echo=$id)") }
         }
     }
 
-    /**
-     * @param bot     Session
-     * @param context 请求上下文
-     * @param params  请求参数
-     * @return 请求结果
-     */
-    suspend fun action(bot: Bot, context: ActionContext, params: JsonObject? = null): JsonObject {
-        if (!bot.channel.isOpen) {
-            return JsonObject().apply {
-                addProperty("status", "failed")
-                addProperty("retcode", -1)
-                addProperty("message", "WebSocket channel is not opened")
-            }
-        }
-        val action = context.action
-        val request = ActionSendRequest(bot, context, parent, logger, bot.channel, timeout)
-        val reqJson = generateReqJson(action, params)
+    suspend fun action(
+        bot: Bot,
+        context: ActionContext,
+        params: JsonObject? = null,
+        requireMessageId: Boolean = false
+    ): JsonObject {
+        val reqJson = generateReqJson(context.action, params)
         val key = reqJson["echo"].asString
+        val request = ActionSendRequest(bot, context, parent, logger, bot.channel, requestTimeout, key, requireMessageId)
         apiCallbackMap[key] = request
         return try {
             request.send(reqJson)
-        } catch (t: Exception) {
-            if (t is CancellationException && t !is TimeoutCancellationException) throw t
-            val throwExceptions = context.throwExceptions
-            if (throwExceptions == true) throw t
-
-            val error = if (t is ActionFailedException) t.message else "[$action] ${t.message}"
-            val message = "请求失败: $error。如果你认为这是 Overflow 的问题，请带上 logs/onebot 中的日志来反馈。"
+        } catch (e: ActionFailedException) {
+            if (context.throwExceptions == true) throw e
             logGuard.write {
-                if (throwExceptions == false) logger.warn(message) else logger.trace(message)
-                logger.trace("Stacktrace: ", t)
+                if (context.throwExceptions == false) logger.warn(e.message) else logger.trace(e.message)
             }
-            if (t is ActionFailedException) t.json
-            else JsonObject().apply {
-                addProperty("status", "failed")
-                addProperty("retcode", -1)
-                addProperty("message", t.message ?: "")
-            }
+            e.json
         } finally {
             apiCallbackMap.remove(key, request)
         }
